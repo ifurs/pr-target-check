@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { main } from "../src/cli";
 import { GitHub, findToken, type Fetch } from "../src/github";
-import { renderJson, renderMarkdown, renderText, ansi } from "../src/report";
+import { renderJson, renderMarkdown, renderText, ansi, statusLine } from "../src/report";
 import { parseGithubUrl, readLocalWorkflows, scanLocal, scanOwner, scanRemote } from "../src/scan";
 
 const fx = (n: string) => readFileSync(join(__dirname, "fixtures", n), "utf8");
@@ -74,7 +74,9 @@ describe("scanRemote", () => {
   it("says when policies can't be read", async () => {
     const r = await scanRemote(new GitHub("t", fakeFetch(sandboxRoutes([403, {}]))), "o/r");
     expect(r.files[0]!.policy).toEqual({ kind: "unknown", reason: "reading Actions policies needs admin access to the repository", isPublic: true });
-    expect(renderText([r])).toContain("Stops running on December 2, unless an event policy allows it (couldn't check: reading");
+    expect(renderText([r])).toContain(
+      "Blocked since December 2, unless an event policy allows it (couldn't check: reading Actions policies needs admin access to the repository). No pull_request_target runs since December 2 to confirm it.",
+    );
     const r2 = await scanRemote(new GitHub(undefined, fakeFetch(sandboxRoutes())), "o/r");
     expect(r2.files[0]!.policy.kind).toBe("unknown");
     const r3 = await scanRemote(new GitHub("t", fakeFetch(sandboxRoutes([500, "boom"]))), "o/r");
@@ -208,8 +210,8 @@ describe("local scans", () => {
     };
     const text = await run("--offline", dir);
     expect(text.code).toBe(1);
-    expect(text.out).toContain("Stops running on December 2 if the repository is public, unless an event policy allows it (couldn't check: offline mode)");
-    expect(text.out).toContain("2 pull_request_target workflows in 1 repository, 2 stop running on December 2, 1 unsafe.");
+    expect(text.out).toContain("Blocked since December 2 if the repository is public, unless an event policy allows it (couldn't check: offline mode).\n");
+    expect(text.out).toContain("2 pull_request_target workflows in 1 repository, 2 blocked, 1 unsafe.");
     expect(text.out).toContain("echo '{\"name\":\"Allow pull_request_target for labeler.yml\"");
     expect(text.out).toContain("Don't allow this file as it is.");
     expect((await run("--offline", "--markdown", dir)).out).toContain("#### ❌ `.github/workflows/labeler.yml`");
@@ -237,7 +239,7 @@ describe("report rendering", () => {
     const errored = { name: "o/x", files: [], scanned: 0, error: "nope" };
     const empty = { name: "o/e", files: [], scanned: 2 };
     const text = renderText([blocked, errored, empty], ansi, true);
-    expect(text).toContain('Blocked now: "Only push" doesn\'t allow pull_request_target.');
+    expect(text).toContain('Blocked by a policy: "Only push" doesn\'t allow pull_request_target.');
     expect(text).toContain("\x1b[31m");
     expect(text).toContain("o/e");
     expect(text).toContain("1 couldn't be scanned");
@@ -250,7 +252,7 @@ describe("report rendering", () => {
     const allowed = renderText([await scanRemote(new GitHub("t", fakeFetch(allowAll)), "o/r")]);
     expect(allowed).toContain('Keeps running: allowed by "All".');
     expect(allowed).toContain("stays exploitable");
-    expect(allowed).toContain("none stop running");
+    expect(allowed).toContain("none blocked");
   });
 
   it("caps findings per file unless --verbose", () => {
@@ -293,5 +295,110 @@ ${steps}
   it("findToken prefers env vars", () => {
     expect(findToken({ GH_TOKEN: "a", GITHUB_TOKEN: "b" })).toBe("a");
     expect(findToken({ GITHUB_TOKEN: "b" })).toBe("b");
+  });
+});
+
+describe("run history", () => {
+  const q = "event=pull_request_target&created=%3E%3D2026-12-02&per_page=1";
+  const run = (id: number, conclusion: string | null, created_at: string) => ({ id, event: "pull_request_target", status: "completed", conclusion, created_at });
+  /** Routes for one workflow file's two run queries: startup failures, and any run. */
+  function runs(file: string, failed: [number, ReturnType<typeof run>?], latest?: ReturnType<typeof run>): Record<string, [number, unknown]> {
+    const base = `repos/o/r/actions/workflows/${file}/runs`;
+    return {
+      [`${base}?${q}&status=startup_failure`]: [200, { total_count: failed[0], workflow_runs: failed[1] ? [failed[1]] : [] }],
+      [`${base}?${q}`]: [200, { total_count: latest ? 1 : 0, workflow_runs: latest ? [latest] : [] }],
+    };
+  }
+  const blockedRun = run(5, "startup_failure", "2026-12-09T13:39:33Z");
+
+  it("reports blocked runs without admin access", async () => {
+    const seen: string[] = [];
+    const routes = { ...sandboxRoutes([403, {}]), ...runs("labeler.yml", [12, blockedRun], blockedRun) };
+    const r = await scanRemote(new GitHub(undefined, fakeFetch(routes, seen)), "o/r");
+    expect(seen).toContain(`repos/o/r/actions/workflows/labeler.yml/runs?${q}&status=startup_failure`);
+    expect(r.files[0]!.history).toEqual({
+      since: "2026-12-02",
+      blocked: 12,
+      latestBlocked: { id: 5, conclusion: "startup_failure", date: "2026-12-09", url: "https://github.com/o/r/actions/runs/5" },
+      latest: { id: 5, conclusion: "startup_failure", date: "2026-12-09", url: "https://github.com/o/r/actions/runs/5" },
+    });
+    const text = renderText([r]);
+    expect(text).toContain(
+      "Blocked now: 12 pull_request_target runs since December 2 ended in startup_failure, the latest on 2026-12-09. Blocked runs have 0 jobs and add no check to the pull request. Policies weren't checked: no GitHub token, so policies weren't checked.",
+    );
+    expect(text).toContain("Latest blocked run: https://github.com/o/r/actions/runs/5");
+    expect(text).toContain("2 pull_request_target workflows in 1 repository, 2 blocked, 12 blocked runs since December 2, 1 unsafe.");
+    expect(text).toContain("Or keep it as it is and allow only this file:");
+    expect(renderMarkdown([r])).toContain("[Latest blocked run](https://github.com/o/r/actions/runs/5)");
+    const json = JSON.parse(renderJson([r])).results[0].files[0];
+    expect(json).toMatchObject({ stopsRunning: true, needsAction: true, history: { blocked: 12 } });
+  });
+
+  it("a run that started since December 2 beats the assumed block", async () => {
+    const ok = run(9, "skipped", "2026-12-15T08:00:00Z");
+    const routes = {
+      ...sandboxRoutes([403, {}]),
+      ...runs("labeler.yml", [3, blockedRun], ok),
+      ...runs("pwn-request.yml", [0], run(10, "success", "2026-12-16T08:00:00Z")),
+    };
+    const r = await scanRemote(new GitHub("t", fakeFetch(routes)), "o/r");
+    const text = renderText([r]);
+    expect(text).toContain(
+      "Runs: its latest pull_request_target run (2026-12-15) started, after 3 pull_request_target runs ended in startup_failure. So an event policy allows it, or GitHub's block doesn't cover this repository.",
+    );
+    expect(text).toContain("✓ .github/workflows/labeler.yml");
+    expect(text).toContain("Latest run: https://github.com/o/r/actions/runs/9");
+    expect(text).toContain("It still runs, so it stays exploitable.");
+    expect(text).not.toContain("Or keep it as it is and allow only this file:");
+    expect(text).toContain("2 pull_request_target workflows in 1 repository, none blocked, 3 blocked runs since December 2, 1 unsafe.");
+  });
+
+  it("combines run history with what policies say", async () => {
+    const allow = (name: string, events: string[]) => ({
+      name,
+      enforcement: "active",
+      conditions: { workflow_path: { include: [".github/workflows/labeler.yml"] } },
+      rules: [{ type: "restrict_action_events", parameters: { allowed_events: events } }],
+    });
+    const ok = run(9, "success", "2026-12-15T08:00:00Z");
+    const line = async (policies: unknown[], failed: [number, ReturnType<typeof run>?], latest?: ReturnType<typeof run>) => {
+      const r = await scanRemote(new GitHub("t", fakeFetch({ ...sandboxRoutes(policies), ...runs("labeler.yml", failed, latest) })), "o/r");
+      return statusLine(r.files[0]!);
+    };
+    expect(await line([allow("A", ["pull_request_target", "workflow_dispatch"])], [1, blockedRun], blockedRun)).toContain(
+      'Yet "A" allows it, so look for an error in the file',
+    );
+    expect(await line([allow("A", ["pull_request_target", "workflow_dispatch"])], [0], ok)).toBe(
+      'Keeps running: allowed by "A", and its latest pull_request_target run (2026-12-15) started.',
+    );
+    expect(await line([allow("P", ["push"])], [1, blockedRun], blockedRun)).toContain(`"P" doesn't allow pull_request_target.`);
+    expect(await line([allow("P", ["push"])], [0], ok)).toContain(`started, though "P" doesn't allow pull_request_target. Check the policy's Insights.`);
+    expect(await line([], [1, blockedRun], blockedRun)).toContain("No Actions event policy allows pull_request_target for this file.");
+    expect(await line([], [0])).toBe(
+      "Blocked since December 2: no Actions event policy allows pull_request_target for this file. No pull_request_target runs since December 2 to confirm it.",
+    );
+  });
+
+  it("keeps going when the run history can't be read, and skips private repositories", async () => {
+    const routes = { ...sandboxRoutes(), [`repos/o/r/actions/workflows/labeler.yml/runs?${q}`]: [500, "boom"] as [number, unknown] };
+    const r = await scanRemote(new GitHub("t", fakeFetch(routes)), "o/r");
+    expect(r.files[0]!.historyError).toBe("couldn't read the runs of labeler.yml (HTTP 500)");
+    expect(statusLine(r.files[0]!)).toContain("Run history couldn't be read: couldn't read the runs of labeler.yml (HTTP 500).");
+
+    const priv = sandboxRoutes();
+    priv["repos/o/r"] = [200, repo("o/r", { private: true, visibility: "private" })];
+    const seen: string[] = [];
+    await scanRemote(new GitHub("t", fakeFetch(priv, seen)), "o/r");
+    expect(seen.some((s) => s.includes("/runs"))).toBe(false);
+  });
+
+  it("ignores runs with a bad id and odd dates", async () => {
+    const routes = {
+      ...sandboxRoutes(),
+      ...runs("labeler.yml", [1, { ...blockedRun, id: Number.NaN }], { ...blockedRun, created_at: "yesterday" }),
+    };
+    const r = await scanRemote(new GitHub("t", fakeFetch(routes)), "o/r");
+    expect(r.files[0]!.history?.latestBlocked).toBeUndefined();
+    expect(r.files[0]!.history?.latest?.date).toBe("unknown date");
   });
 });

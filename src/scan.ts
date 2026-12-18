@@ -2,13 +2,38 @@
 import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { mapLimit, type GitHub, type RepoInfo } from "./github";
+import { mapLimit, type GitHub, type RepoInfo, type WorkflowRun } from "./github";
 import { evaluatePolicies, type ApiPolicy, type PolicyStatus } from "./policy";
 import { analyzeWorkflow, type WorkflowAnalysis } from "./workflow";
 
 export interface FileResult {
   analysis: WorkflowAnalysis;
   policy: PolicyStatus;
+  /** This file's pull_request_target runs since the block began. Missing when not checked. */
+  history?: RunHistory;
+  /** Why the run history couldn't be read. */
+  historyError?: string;
+}
+
+/** The day GitHub started blocking pull_request_target in public repositories. */
+export const BLOCK_START = "2026-12-02";
+
+export interface RunRef {
+  id: number;
+  conclusion: string | null;
+  /** YYYY-MM-DD */
+  date: string;
+  url: string;
+}
+
+export interface RunHistory {
+  since: string;
+  /** pull_request_target runs since `since` that ended in startup_failure: what a blocked run looks like. */
+  blocked: number;
+  /** The newest of those. */
+  latestBlocked?: RunRef;
+  /** The newest pull_request_target run since `since`, whatever happened to it. */
+  latest?: RunRef;
 }
 
 export interface RepoResult {
@@ -37,6 +62,38 @@ function analyzeAll(sources: { path: string; source: string }[], ctx: Ctx): File
     .map((s) => analyzeWorkflow(s.path, s.source))
     .filter((a) => a.usesPrTarget)
     .map((analysis) => ({ analysis, policy: statusFor(ctx, analysis.path, analysis.triggers) }));
+}
+
+function runRef(slug: string, r: WorkflowRun | undefined): RunRef | undefined {
+  if (!r || !Number.isSafeInteger(r.id)) return undefined;
+  const date = /^\d{4}-\d{2}-\d{2}/.exec(String(r.created_at ?? ""))?.[0] ?? "unknown date";
+  return { id: r.id, conclusion: r.conclusion ?? null, date, url: `https://github.com/${slug}/actions/runs/${r.id}` };
+}
+
+/** What the file's runs say since the block began. Needs no admin access, unlike policies. */
+export async function runHistory(gh: GitHub, slug: string, file: string, since = BLOCK_START): Promise<RunHistory> {
+  const q = { event: "pull_request_target", created: `>=${since}`, per_page: "1" };
+  const [failed, any] = await Promise.all([
+    gh.workflowRuns(slug, file, { ...q, status: "startup_failure" }),
+    gh.workflowRuns(slug, file, q),
+  ]);
+  return {
+    since,
+    blocked: failed?.total_count ?? 0,
+    latestBlocked: runRef(slug, failed?.workflow_runs[0]),
+    latest: runRef(slug, any?.workflow_runs[0]),
+  };
+}
+
+async function addHistory(gh: GitHub, slug: string, files: FileResult[]): Promise<void> {
+  await mapLimit(files, 4, async (f) => {
+    if (f.policy.kind === "not-affected") return;
+    try {
+      f.history = await runHistory(gh, slug, f.analysis.path);
+    } catch (e) {
+      f.historyError = (e as Error).message;
+    }
+  });
 }
 
 export function readLocalWorkflows(dir: string): { path: string; source: string }[] {
@@ -90,7 +147,9 @@ export async function scanLocal(dir: string, gh: GitHub | undefined): Promise<Re
   } else if (needsContext) {
     ctx.reason = !gh ? "offline mode" : "no github.com remote found";
   }
-  return { name: slug ?? dir, slug, visibility: ctx.visibility, files: analyzeAll(sources, ctx), scanned: sources.length, note };
+  const files = analyzeAll(sources, ctx);
+  if (gh && slug && ctx.visibility === "public") await addHistory(gh, slug, files);
+  return { name: slug ?? dir, slug, visibility: ctx.visibility, files, scanned: sources.length, note };
 }
 
 export async function scanRemote(gh: GitHub, slugOrInfo: string | RepoInfo): Promise<RepoResult> {
@@ -103,11 +162,13 @@ export async function scanRemote(gh: GitHub, slugOrInfo: string | RepoInfo): Pro
     if (visibility === "public" && sources.some((s) => /\bpull_request_target\b/.test(s.source))) {
       Object.assign(ctx, await gh.policies(info.full_name));
     }
+    const files = analyzeAll(sources, ctx);
+    if (visibility === "public") await addHistory(gh, info.full_name, files);
     return {
       name: info.full_name,
       slug: info.full_name,
       visibility,
-      files: analyzeAll(sources, ctx),
+      files,
       scanned: sources.length,
       note: info.archived
         ? "Archived: workflows don't run."

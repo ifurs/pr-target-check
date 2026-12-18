@@ -1,10 +1,13 @@
 # Moving off `pull_request_target`
 
-From **December 2, 2026**, GitHub blocks workflows triggered by `pull_request_target` in public
-repositories unless an Actions event policy allows them
-([changelog](https://github.blog/changelog/2026-11-02-pull_request_target-blocked-by-default-december-2/),
+Since **December 2, 2026**, GitHub blocks workflows triggered by `pull_request_target` in affected
+public repositories unless an Actions event policy allows them
+([changelog](https://github.blog/changelog/2026-12-02-github-actions-will-block-pull-request-target-by-default-in-affected-public-repo/),
 [docs](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target)).
 Private and internal repositories, and GitHub Enterprise Server, aren't affected.
+
+A blocked run shows up in the Actions tab as a `startup_failure` run with 0 jobs. It adds no
+check to the pull request, so nothing on the PR tells you it didn't run.
 
 `pr-target-check` tells you which of three fixes fits each workflow.
 

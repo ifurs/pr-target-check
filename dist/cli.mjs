@@ -7563,6 +7563,18 @@ var GitHub = class {
     const byId = new Map(details.map((d) => [d.id, d]));
     return { policies: all.map((p) => byId.get(p.id) ?? p) };
   }
+  /**
+   * Runs of one workflow file, newest first, filtered by `query` (event, status, created, …).
+   * Undefined when GitHub doesn't know the workflow (it never ran). Needs no admin access.
+   */
+  async workflowRuns(fullName, file, query) {
+    const name = file.split("/").pop();
+    const qs = new URLSearchParams(query).toString();
+    const r = await this.get(`repos/${fullName}/actions/workflows/${encodeURIComponent(name)}/runs?${qs}`);
+    if (r.status === 404) return void 0;
+    if (!r.data || !Array.isArray(r.data.workflow_runs)) throw new Error(`couldn't read the runs of ${name} (HTTP ${r.status})`);
+    return r.data;
+  }
   /** Public, non-archived repositories of an organization or user. */
   async publicRepos(owner) {
     const out = [];
@@ -7799,12 +7811,23 @@ function parseFailure(path, source, error) {
 
 // src/report.ts
 var GUIDE_URL = "https://github.com/ifurs/pr-target-check/blob/main/docs/migrate.md";
-function stopsRunning(p) {
+var SINCE = "December 2";
+var runs = (n) => `${n} pull_request_target run${n === 1 ? "" : "s"}`;
+function runEvidence(f) {
+  const latest = f.history?.latest;
+  if (!latest) return void 0;
+  return latest.conclusion === "startup_failure" ? "blocked" : "running";
+}
+function stopsRunning(f) {
+  const p = f.policy;
+  if (p.kind === "not-affected") return false;
+  const e = runEvidence(f);
+  if (e) return e === "blocked";
   return p.kind === "blocked-by-default" || p.kind === "blocked-by-policy" || p.kind === "unknown";
 }
 var otherBlocked = (p) => (p.kind === "allowed" || p.kind === "blocked-by-policy") && p.otherBlocked ? p.otherBlocked : [];
 function needsAction(f) {
-  return f.policy.kind !== "not-affected" && (stopsRunning(f.policy) || f.analysis.risk === "unsafe" || otherBlocked(f.policy).length > 0);
+  return f.policy.kind !== "not-affected" && (stopsRunning(f) || f.analysis.risk === "unsafe" || otherBlocked(f.policy).length > 0);
 }
 function otherBlockedText(p) {
   const ev = otherBlocked(p);
@@ -7812,18 +7835,39 @@ function otherBlockedText(p) {
   const names = ev.map((e) => `\`${e}\``).join(", ");
   return ` But its ${ev.length === 1 ? "trigger" : "triggers"} ${names} ${ev.length === 1 ? "isn't" : "aren't"} in the policy's allowed_events, so the workflow won't run on ${ev.length === 1 ? "it" : "them"}. Add ${ev.length === 1 ? "it" : "them"} to the policy.`;
 }
-function statusLine(p) {
+var unchecked = (p) => p.kind === "unknown" ? ` Policies weren't checked: ${p.reason}.` : "";
+function statusLine(f) {
+  const p = f.policy;
+  const h = f.history;
+  const e = runEvidence(f);
+  if (h && e === "blocked") {
+    const head = `Blocked now: ${runs(h.blocked)} since ${SINCE} ended in startup_failure, the latest on ${h.latest.date}. Blocked runs have 0 jobs and add no check to the pull request.`;
+    if (p.kind === "allowed") return `${head} Yet ${list(p.policies)} allows it, so look for an error in the file, and at the policy's Insights.`;
+    if (p.kind === "blocked-by-policy") return `${head} ${list(p.policies)} doesn't allow pull_request_target.${otherBlockedText(p)}`;
+    if (p.kind === "blocked-by-default") return `${head} No Actions event policy allows pull_request_target for this file.`;
+    return head + unchecked(p);
+  }
+  if (h && e === "running") {
+    const after = h.blocked ? `, after ${runs(h.blocked)} ended in startup_failure` : "";
+    const started = `its latest pull_request_target run (${h.latest.date}) started${after}`;
+    if (p.kind === "allowed") return `Keeps running: allowed by ${list(p.policies)}, and ${started}.${otherBlockedText(p)}`;
+    if (p.kind === "blocked-by-policy") {
+      return `Runs: ${started}, though ${list(p.policies)} doesn't allow pull_request_target. Check the policy's Insights.${otherBlockedText(p)}`;
+    }
+    return `Runs: ${started}. So an event policy allows it, or GitHub's block doesn't cover this repository.${unchecked(p)}`;
+  }
+  const quiet = h ? ` No pull_request_target runs since ${SINCE} to confirm it.` : f.historyError ? ` Run history couldn't be read: ${f.historyError}.` : "";
   switch (p.kind) {
     case "allowed":
       return `Keeps running: allowed by ${list(p.policies)}.${otherBlockedText(p)}`;
     case "blocked-by-policy":
-      return `Blocked now: ${list(p.policies)} doesn't allow pull_request_target.${otherBlockedText(p)}`;
+      return `Blocked by a policy: ${list(p.policies)} doesn't allow pull_request_target.${otherBlockedText(p)}${quiet}`;
     case "blocked-by-default":
-      return "Stops running on December 2: no Actions event policy allows pull_request_target for this file.";
+      return `Blocked since ${SINCE}: no Actions event policy allows pull_request_target for this file.${quiet}`;
     case "not-affected":
       return `Not affected (${p.reason}).`;
     case "unknown":
-      return `Stops running on December 2${p.isPublic ? "" : " if the repository is public"}, unless an event policy allows it (couldn't check: ${p.reason}).`;
+      return `Blocked since ${SINCE}${p.isPublic ? "" : " if the repository is public"}, unless an event policy allows it (couldn't check: ${p.reason}).${quiet}`;
   }
 }
 var RISK_TEXT = {
@@ -7848,12 +7892,15 @@ function fixLines(f, slug) {
       out.push("If it only needs read access, add `permissions: contents: read` and switch to `pull_request` instead.");
     }
   }
-  if (allowable(a.fix) && f.policy.kind !== "allowed") {
+  const stillRuns = f.policy.kind === "allowed" || runEvidence(f) === "running";
+  if (allowable(a.fix) && !stillRuns) {
     out.push("Or keep it as it is and allow only this file:");
     out.push(`  ${allowPolicyCommand(slug ?? "OWNER/REPO", a.path, a.triggers)}`);
   }
   if (a.risk === "unsafe" && f.policy.kind === "allowed") {
     out.push("A policy allows this file, so it keeps running, and it stays exploitable. Fix it or remove it from that policy.");
+  } else if (a.risk === "unsafe" && stillRuns) {
+    out.push("It still runs, so it stays exploitable. Fix it, or remove whatever allows it to run.");
   }
   return out;
 }
@@ -7884,8 +7931,10 @@ function renderText(results, s = plain, verbose = false) {
       const a = f.analysis;
       const mark = needsAction(f) ? s.red("\u2717") : f.policy.kind === "not-affected" ? s.dim("\u2013") : s.green("\u2713");
       out.push(`  ${mark} ${s.bold(clean(a.path))}`);
-      const st = statusLine(f.policy);
-      out.push(`      ${stopsRunning(f.policy) ? s.yellow(st) : st}`);
+      const st = statusLine(f);
+      out.push(`      ${stopsRunning(f) ? s.yellow(st) : st}`);
+      const run = shownRun(f);
+      if (run) out.push(s.dim(`      ${run.label}: ${clean(run.url)}`));
       if (a.error) out.push(`      ${s.yellow(a.error)}`);
       const riskText = RISK_TEXT[a.risk];
       out.push(`      ${a.risk === "unsafe" ? s.red(riskText) : a.risk === "review" ? s.yellow(riskText) : riskText}`);
@@ -7910,13 +7959,15 @@ function renderText(results, s = plain, verbose = false) {
 }
 function summary(results, s = plain) {
   const files = results.flatMap((r) => r.files);
-  const stop = files.filter((f) => stopsRunning(f.policy)).length;
+  const stop = files.filter((f) => stopsRunning(f)).length;
+  const blockedRuns = files.reduce((n, f) => n + (f.history?.blocked ?? 0), 0);
   const unsafe = files.filter((f) => f.analysis.risk === "unsafe" && f.policy.kind !== "not-affected").length;
   const errors = results.filter((r) => r.error).length;
   const repos = results.length === 1 ? "1 repository" : `${results.length} repositories`;
   if (files.length === 0 && errors === 0) return s.green(`\u2713 No pull_request_target workflows in ${repos}. Nothing to do.`);
   const parts = [`${files.length} pull_request_target workflow${files.length === 1 ? "" : "s"} in ${repos}`];
-  parts.push(stop ? s.yellow(`${stop} stop${stop === 1 ? "s" : ""} running on December 2`) : s.green("none stop running"));
+  parts.push(stop ? s.yellow(`${stop} blocked`) : s.green("none blocked"));
+  if (blockedRuns) parts.push(s.yellow(`${blockedRuns} blocked run${blockedRuns === 1 ? "" : "s"} since ${SINCE}`));
   if (unsafe) parts.push(s.red(`${unsafe} unsafe`));
   if (errors) parts.push(s.red(`${errors} couldn't be scanned`));
   return parts.join(", ") + ".";
@@ -7933,7 +7984,8 @@ function renderMarkdown(results) {
     for (const f of r.files) {
       const a = f.analysis;
       out.push(`#### ${needsAction(f) ? "\u274C" : "\u2705"} ${mdCode(a.path)}`, "");
-      out.push(`- ${statusLine(f.policy)}`);
+      const run = shownRun(f);
+      out.push(`- ${statusLine(f)}${run ? ` [${run.label}](${run.url})` : ""}`);
       out.push(`- ${RISK_TEXT[a.risk]}`);
       if (a.error) out.push(`- ${mdText(a.error)}`);
       for (const fd of a.findings) out.push(`  - ${fd.line ? `line ${fd.line}: ` : ""}${mdText(fd.message)}`);
@@ -7958,7 +8010,7 @@ function renderJson(results) {
         ...r,
         files: r.files.map((f) => ({
           ...f,
-          stopsRunning: stopsRunning(f.policy),
+          stopsRunning: stopsRunning(f),
           needsAction: needsAction(f),
           allowPolicy: allowable(f.analysis.fix) ? allowPolicyBody(f.analysis.path, f.analysis.triggers) : void 0
         }))
@@ -7967,6 +8019,12 @@ function renderJson(results) {
     null,
     2
   );
+}
+function shownRun(f) {
+  const h = f.history;
+  if (!h?.latest) return void 0;
+  if (runEvidence(f) === "blocked") return { label: "Latest blocked run", url: h.latest.url };
+  return { label: "Latest run", url: h.latest.url };
 }
 function showFix(f) {
   const a = f.analysis;
@@ -7979,6 +8037,7 @@ function showFix(f) {
 import { execFileSync as execFileSync2 } from "node:child_process";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+var BLOCK_START = "2026-12-02";
 function statusFor(ctx, file, triggers) {
   if (ctx.visibility && ctx.visibility !== "public") return { kind: "not-affected", reason: `${ctx.visibility} repository` };
   if (ctx.policies) return evaluatePolicies(ctx.policies, file, triggers);
@@ -7986,6 +8045,34 @@ function statusFor(ctx, file, triggers) {
 }
 function analyzeAll(sources, ctx) {
   return sources.map((s) => analyzeWorkflow(s.path, s.source)).filter((a) => a.usesPrTarget).map((analysis) => ({ analysis, policy: statusFor(ctx, analysis.path, analysis.triggers) }));
+}
+function runRef(slug, r) {
+  if (!r || !Number.isSafeInteger(r.id)) return void 0;
+  const date = /^\d{4}-\d{2}-\d{2}/.exec(String(r.created_at ?? ""))?.[0] ?? "unknown date";
+  return { id: r.id, conclusion: r.conclusion ?? null, date, url: `https://github.com/${slug}/actions/runs/${r.id}` };
+}
+async function runHistory(gh, slug, file, since = BLOCK_START) {
+  const q = { event: "pull_request_target", created: `>=${since}`, per_page: "1" };
+  const [failed, any] = await Promise.all([
+    gh.workflowRuns(slug, file, { ...q, status: "startup_failure" }),
+    gh.workflowRuns(slug, file, q)
+  ]);
+  return {
+    since,
+    blocked: failed?.total_count ?? 0,
+    latestBlocked: runRef(slug, failed?.workflow_runs[0]),
+    latest: runRef(slug, any?.workflow_runs[0])
+  };
+}
+async function addHistory(gh, slug, files) {
+  await mapLimit(files, 4, async (f) => {
+    if (f.policy.kind === "not-affected") return;
+    try {
+      f.history = await runHistory(gh, slug, f.analysis.path);
+    } catch (e) {
+      f.historyError = e.message;
+    }
+  });
 }
 function readLocalWorkflows(dir) {
   const wfDir = join(dir, ".github", "workflows");
@@ -8031,7 +8118,9 @@ async function scanLocal(dir, gh) {
   } else if (needsContext) {
     ctx.reason = !gh ? "offline mode" : "no github.com remote found";
   }
-  return { name: slug ?? dir, slug, visibility: ctx.visibility, files: analyzeAll(sources, ctx), scanned: sources.length, note };
+  const files = analyzeAll(sources, ctx);
+  if (gh && slug && ctx.visibility === "public") await addHistory(gh, slug, files);
+  return { name: slug ?? dir, slug, visibility: ctx.visibility, files, scanned: sources.length, note };
 }
 async function scanRemote(gh, slugOrInfo) {
   const name = typeof slugOrInfo === "string" ? slugOrInfo : slugOrInfo.full_name;
@@ -8043,11 +8132,13 @@ async function scanRemote(gh, slugOrInfo) {
     if (visibility === "public" && sources.some((s) => /\bpull_request_target\b/.test(s.source))) {
       Object.assign(ctx, await gh.policies(info.full_name));
     }
+    const files = analyzeAll(sources, ctx);
+    if (visibility === "public") await addHistory(gh, info.full_name, files);
     return {
       name: info.full_name,
       slug: info.full_name,
       visibility,
-      files: analyzeAll(sources, ctx),
+      files,
       scanned: sources.length,
       note: info.archived ? "Archived: workflows don't run." : info.fork ? "Fork: these files probably come from the upstream repository, and Actions are often disabled in forks." : void 0
     };
@@ -8067,8 +8158,9 @@ async function scanOwner(gh, owner, onProgress) {
 
 // src/cli.ts
 var VERSION = true ? "0.1.0" : "dev";
-var HELP = `pr-target-check: find GitHub Actions workflows that stop running when GitHub blocks
-pull_request_target in public repositories on December 2, 2026, and get a safe fix for each.
+var HELP = `pr-target-check: find the GitHub Actions workflows that GitHub has blocked since
+December 2, 2026, when pull_request_target stopped running by default in public repositories,
+and get a safe fix for each. Blocked runs end in startup_failure with 0 jobs.
 
 Usage:
   pr-target-check [path]            scan a local checkout (default: current directory)
@@ -8078,16 +8170,17 @@ Usage:
 Options:
   --markdown     print a Markdown report (for an issue or $GITHUB_STEP_SUMMARY)
   --json         print JSON
-  --offline      local scan only; don't ask GitHub about visibility or policies
+  --offline      local scan only; don't ask GitHub about visibility, policies or runs
   --verbose      show every finding and repositories with nothing to report
   -h, --help     show this help
   -v, --version  show the version
 
-Token: GH_TOKEN, GITHUB_TOKEN, or \`gh auth token\`. Public repos work without one,
-but checking Actions event policies needs admin access to the repository.
+Token: GH_TOKEN, GITHUB_TOKEN, or \`gh auth token\`. Public repos work without one.
+Run history (startup_failure runs since December 2) needs no admin access; reading
+Actions event policies does.
 Read-only: it never changes anything on GitHub.
 
-Exit code: 0 nothing to do, 1 something stops running or is unsafe, 2 error.`;
+Exit code: 0 nothing to do, 1 something is blocked or unsafe, 2 error.`;
 async function main(argv, io = { out: process.stdout, err: process.stderr, env: process.env }) {
   let args;
   try {
