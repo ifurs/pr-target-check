@@ -8,8 +8,9 @@ import { scanLocal, scanOwner, scanRemote, type RepoResult } from "./scan";
 declare const __VERSION__: string;
 const VERSION = typeof __VERSION__ === "string" ? __VERSION__ : "dev";
 
-const HELP = `pr-target-check: find GitHub Actions workflows that stop running when GitHub blocks
-pull_request_target in public repositories on December 2, 2026, and get a safe fix for each.
+const HELP = `pr-target-check: find the GitHub Actions workflows that GitHub has blocked since
+December 2, 2026, when pull_request_target stopped running by default in public repositories,
+and get a safe fix for each. Blocked runs end in startup_failure with 0 jobs.
 
 Usage:
   pr-target-check [path]            scan a local checkout (default: current directory)
@@ -19,16 +20,17 @@ Usage:
 Options:
   --markdown     print a Markdown report (for an issue or $GITHUB_STEP_SUMMARY)
   --json         print JSON
-  --offline      local scan only; don't ask GitHub about visibility or policies
+  --offline      local scan only; don't ask GitHub about visibility, policies or runs
   --verbose      show every finding and repositories with nothing to report
   -h, --help     show this help
   -v, --version  show the version
 
-Token: GH_TOKEN, GITHUB_TOKEN, or \`gh auth token\`. Public repos work without one,
-but checking Actions event policies needs admin access to the repository.
+Token: GH_TOKEN, GITHUB_TOKEN, or \`gh auth token\`. Public repos work without one.
+Run history (startup_failure runs since December 2) needs no admin access; reading
+Actions event policies does.
 Read-only: it never changes anything on GitHub.
 
-Exit code: 0 nothing to do, 1 something stops running or is unsafe, 2 error.`;
+Exit code: 0 nothing to do, 1 something is blocked or unsafe, 2 error.`;
 
 export async function main(argv: string[], io = { out: process.stdout, err: process.stderr, env: process.env }): Promise<number> {
   let args;

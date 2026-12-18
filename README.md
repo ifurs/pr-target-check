@@ -1,18 +1,29 @@
 # pr-target-check
 
-Find the GitHub Actions workflows that stop running on **December 2, 2026**, and get a safe fix for each one.
+Find the GitHub Actions workflows that GitHub has **blocked since December 2, 2026**, and get a safe fix for each one.
 
 ```sh
 npx github:ifurs/pr-target-check owner/repo
 ```
 
-## What's changing
+## What changed
 
-From December 2, 2026, GitHub blocks workflows triggered by `pull_request_target` in **public** repositories, unless an Actions event policy allows them ([changelog](https://github.blog/changelog/2026-11-02-pull_request_target-blocked-by-default-december-2/)).
+Since December 2, 2026, GitHub blocks workflows triggered by `pull_request_target` in affected **public** repositories, unless an Actions event policy allows them ([changelog](https://github.blog/changelog/2026-12-02-github-actions-will-block-pull-request-target-by-default-in-affected-public-repo/)).
 
 - Labelers, welcome bots, CLA checks and preview builds often use `pull_request_target`.
-- When they're blocked, they don't fail loudly. They just stop running.
+- A blocked run doesn't fail on the pull request. It shows up in the Actions tab as a `startup_failure` run with 0 jobs, and the PR gets no check at all, so it's easy to miss.
 - Private and internal repositories, and GitHub Enterprise Server, aren't affected.
+
+### Find your blocked runs
+
+With the [GitHub CLI](https://cli.github.com/), this counts one repository's blocked runs per workflow file. Any read access is enough.
+
+```sh
+gh api --paginate "repos/OWNER/REPO/actions/runs?event=pull_request_target&status=startup_failure&created=>=2026-12-02&per_page=100" \
+  --jq '.workflow_runs[].path' | sort | uniq -c
+```
+
+`pr-target-check` does this for you, for every workflow and every repository of an owner, and says what to change.
 
 ## Quick start
 
@@ -34,33 +45,43 @@ For each workflow that uses `pull_request_target`, you get three answers.
 
 | Question | Possible answers |
 |---|---|
-| **1. Will it stop running?** | **Stops running on December 2**: no event policy allows it.<br>**Keeps running**: a policy allows it.<br>**Blocked now**: a policy already blocks it.<br>**Not affected**: the repository is private or internal. |
+| **1. Is it blocked?** | **Blocked now**: its `pull_request_target` runs since December 2 end in `startup_failure`.<br>**Runs**: its latest run since December 2 started, so something allows it.<br>**Blocked since December 2**: no event policy allows it, and there are no runs yet to confirm it.<br>**Keeps running**: a policy allows it.<br>**Blocked by a policy**: a policy doesn't allow `pull_request_target`.<br>**Not affected**: the repository is private or internal. |
 | **2. Is it safe?** | **Likely unsafe**: it checks out the pull request's code and runs it, or puts PR text into a script.<br>**Check it**: it touches PR code, or calls code the tool can't see.<br>**Looks safe**: it doesn't check out or run PR code. |
 | **3. What's the fix?** | **Switch** to `pull_request`.<br>**Split** into `pull_request` + `workflow_run`.<br>**Allow** only this file with an event policy (offered only for files that look safe). |
 
 ## Example
 
+Output for a made-up repository, shortened:
+
 ```text
-$ npx github:ifurs/pr-target-check nodejs/node
-nodejs/node  (public)
-  ✗ .github/workflows/commit-lint.yml
-      Stops running on December 2, unless an event policy allows it (couldn't check: reading
-      Actions policies needs admin access to the repository).
+$ npx github:ifurs/pr-target-check your-org/website
+your-org/website  (public)
+  ✗ .github/workflows/labeler.yml
+      Blocked now: 41 pull_request_target runs since December 2 ended in startup_failure, the latest
+      on 2026-12-16. Blocked runs have 0 jobs and add no check to the pull request. Policies weren't
+      checked: reading Actions policies needs admin access to the repository.
+      Latest blocked run: https://github.com/your-org/website/actions/runs/…
       Looks safe: it doesn't check out or run pull request code.
+        Asks for write access with the GITHUB_TOKEN.
       Fix:
-        Change `pull_request_target` to `pull_request`. It uses no secrets and asks for no
-        write access, so fork PRs can run it with a read-only token. …
+        Split it into two workflows: `pull_request` does the untrusted part with no secrets, then a
+        `workflow_run` workflow does the privileged part (comments, labels, secrets) without running PR code. …
         Or keep it as it is and allow only this file:
-          echo '{"name":"Allow pull_request_target for commit-lint.yml", …}' | gh api --method POST …
-  …
-6 pull_request_target workflows in 1 repository, 6 stop running on December 2.
+          echo '{"name":"Allow pull_request_target for labeler.yml", …}' | gh api --method POST …
+  ✓ .github/workflows/welcome.yml
+      Runs: its latest pull_request_target run (2026-12-17) started. So an event policy allows it, or
+      GitHub's block doesn't cover this repository. …
+      Latest run: https://github.com/your-org/website/actions/runs/…
+      Looks safe: it doesn't check out or run pull request code.
+
+2 pull_request_target workflows in 1 repository, 1 blocked, 41 blocked runs since December 2.
 ```
 
 A workflow that checks out the pull request's code and then runs it gets this instead:
 
 ```text
   ✗ .github/workflows/pwn-request.yml
-      Stops running on December 2, unless an event policy allows it (couldn't check: …).
+      Blocked now: 7 pull_request_target runs since December 2 ended in startup_failure, …
       Likely unsafe: it looks like it can run code from a pull request with this repository's token or secrets.
         - line 7: "actions/checkout@v6" checks out the pull request's code (${{ github.event.pull_request.head.sha }}).
         - line 10: "Install" runs commands after the pull request's code is checked out. …
@@ -86,9 +107,11 @@ The full guide covers all three fixes, with the mistakes people often make: [doc
 
 | Situation | What happens |
 |---|---|
-| No token | Public repos still work, up to 60 GitHub API requests an hour. Policies aren't checked. |
-| Token without admin access | Workflows are checked. Policies can't be read, so the result says *couldn't check* and assumes the default block. |
+| No token | Public repos still work, up to 60 GitHub API requests an hour. Workflows and run history are checked; policies aren't. |
+| Token without admin access | Workflows and run history are checked. Policies can't be read, so a file with no runs since December 2 says *couldn't check* and assumes the default block. |
 | Token with admin access to the repo | Everything is checked, including org and enterprise policies that apply to the repo. |
+
+Run history wins over policies: a run that started since December 2 shows the file isn't blocked, and a `startup_failure` run shows it is, whatever the tool could or couldn't read about policies. Each file costs two extra API requests.
 
 The tool looks for a token in `GH_TOKEN`, then `GITHUB_TOKEN`, then `gh auth token`.
 
@@ -101,7 +124,7 @@ The tool looks for a token in `GH_TOKEN`, then `GITHUB_TOKEN`, then `gh auth tok
 | `--owner NAME` | Scan every public, non-archived repository of an org or user. `--org` works too. |
 | `--markdown` | Print a Markdown report, for an issue or `$GITHUB_STEP_SUMMARY`. |
 | `--json` | Print JSON (see [JSON output](#json-output)). |
-| `--offline` | Local scan only. Don't ask GitHub about visibility or policies. |
+| `--offline` | Local scan only. Don't ask GitHub about visibility, policies or runs. |
 | `--verbose` | Show every finding, and repositories with nothing to report. |
 | `-h`, `--help` / `-v`, `--version` | Help and version. |
 
@@ -110,7 +133,7 @@ The tool looks for a token in `GH_TOKEN`, then `GITHUB_TOKEN`, then `gh auth tok
 | Code | Meaning |
 |---|---|
 | `0` | Nothing to do. |
-| `1` | A workflow stops running, is blocked, or looks unsafe. |
+| `1` | A workflow is blocked, or looks unsafe. |
 | `2` | Error: bad arguments, or a repository couldn't be scanned. This wins over `1`. |
 
 ## Run it in CI
@@ -125,11 +148,12 @@ on:
     - cron: "0 6 * * 1"
 permissions:
   contents: read
+  actions: read   # run history
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
       - run: npx -y github:ifurs/pr-target-check#v0.1.0 "$GITHUB_REPOSITORY" --markdown >> "$GITHUB_STEP_SUMMARY"
@@ -137,7 +161,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
 ```
 
-The job's token can't read Actions policies, because that needs admin access. So files you've already allowed still show as *couldn't check*. To check policies too, use a token with admin access to the repository.
+The job's token can't read Actions policies, because that needs admin access. Run history still shows which files are blocked and which run. A file you've allowed that hasn't run since December 2 shows as *couldn't check*. To check policies too, use a token with admin access to the repository.
 
 ## JSON output
 
@@ -166,8 +190,14 @@ The job's token can't read Actions policies, because that needs admin access. So
             "error": "…"               // optional: the file couldn't be parsed
           },
           "policy": { "kind": "blocked-by-default" },
-          "stopsRunning": true,        // it won't run on pull_request_target after December 2
-          "needsAction": true,         // it stops running, is unsafe, or a policy blocks one of its triggers
+          "history": {                 // missing when not checked (offline, private repo); see historyError
+            "since": "2026-12-02",
+            "blocked": 41,             // pull_request_target runs since then that ended in startup_failure
+            "latestBlocked": { "id": 123, "conclusion": "startup_failure", "date": "2026-12-16", "url": "…" },
+            "latest": { "id": 123, "conclusion": "startup_failure", "date": "2026-12-16", "url": "…" }
+          },
+          "stopsRunning": true,        // it's blocked: its latest run since December 2 didn't start, or no policy allows it
+          "needsAction": true,         // it's blocked, is unsafe, or a policy blocks one of its triggers
           "allowPolicy": { … }         // only when allowing is reasonable: the request body for the policy
         }
       ]
@@ -208,7 +238,10 @@ Risk comes from the findings. Any high finding makes a file `unsafe`. Any medium
 - A step that runs after a PR checkout but only reads files is still flagged, so read the finding.
 - For wider Actions security checks, use [zizmor](https://docs.zizmor.sh/) or [CodeQL for Actions](https://docs.github.com/en/code-security/code-scanning) alongside this tool.
 - How several event policies combine is inferred from GitHub's docs: every active policy that targets the file must allow `pull_request_target`. GitHub's policy **Insights**, which show the runs a policy would block, are the final word.
-- The printed policy command was tested against the live GitHub API on 2026-11-18. GitHub accepted it, and the tool then reported the file as allowed. Whether allowed runs go through can only be seen after December 2.
+- A workflow file with a syntax error also ends in `startup_failure`. If a file shows as *Blocked now* while a policy allows it, check the file first.
+- GitHub says the block applies to "affected" public repositories without defining them, so some public repos still run `pull_request_target` with no policy. Run history shows which: the file shows as *Runs*.
+- Run history only looks at each file's own runs on its current name. Runs of a renamed or deleted workflow aren't counted.
+- The printed policy command was tested against the live GitHub API on 2026-11-18. GitHub accepted it, and the tool then reported the file as allowed.
 
 ## Security
 

@@ -1,7 +1,7 @@
 {
   "name": "pr-target-check",
   "version": "0.1.0",
-  "description": "Find GitHub Actions workflows that break when pull_request_target is blocked on December 2, 2026, and get a safe fix for each one.",
+  "description": "Find the GitHub Actions workflows that pull_request_target blocking has stopped since December 2, 2026 (startup_failure runs), and get a safe fix for each one.",
   "type": "module",
   "license": "MIT",
   "bin": {

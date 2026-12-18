@@ -12,6 +12,19 @@ export interface RepoInfo {
   default_branch: string;
 }
 
+export interface WorkflowRun {
+  id: number;
+  event?: string;
+  status?: string;
+  conclusion?: string | null;
+  created_at?: string;
+}
+
+export interface RunList {
+  total_count: number;
+  workflow_runs: WorkflowRun[];
+}
+
 export interface Response<T> {
   status: number;
   data?: T;
@@ -122,6 +135,19 @@ export class GitHub {
     if (failures.length > 0) return { reason: failures.join("; ") };
     const byId = new Map(details.map((d) => [d.id, d]));
     return { policies: all.map((p) => byId.get(p.id) ?? p) };
+  }
+
+  /**
+   * Runs of one workflow file, newest first, filtered by `query` (event, status, created, …).
+   * Undefined when GitHub doesn't know the workflow (it never ran). Needs no admin access.
+   */
+  async workflowRuns(fullName: string, file: string, query: Record<string, string>): Promise<RunList | undefined> {
+    const name = file.split("/").pop()!;
+    const qs = new URLSearchParams(query).toString();
+    const r = await this.get<RunList>(`repos/${fullName}/actions/workflows/${encodeURIComponent(name)}/runs?${qs}`);
+    if (r.status === 404) return undefined;
+    if (!r.data || !Array.isArray(r.data.workflow_runs)) throw new Error(`couldn't read the runs of ${name} (HTTP ${r.status})`);
+    return r.data;
   }
 
   /** Public, non-archived repositories of an organization or user. */

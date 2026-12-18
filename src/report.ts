@@ -6,7 +6,22 @@ import type { FileResult, RepoResult } from "./scan";
 
 export const GUIDE_URL = "https://github.com/ifurs/pr-target-check/blob/main/docs/migrate.md";
 
-export function stopsRunning(p: PolicyStatus): boolean {
+const SINCE = "December 2";
+const runs = (n: number) => `${n} pull_request_target run${n === 1 ? "" : "s"}`;
+
+/** What the run history proves, if anything: the newest run since the block began either started or didn't. */
+export function runEvidence(f: FileResult): "blocked" | "running" | undefined {
+  const latest = f.history?.latest;
+  if (!latest) return undefined;
+  return latest.conclusion === "startup_failure" ? "blocked" : "running";
+}
+
+/** It won't run on pull_request_target: its runs show it, or no policy allows it. */
+export function stopsRunning(f: FileResult): boolean {
+  const p = f.policy;
+  if (p.kind === "not-affected") return false;
+  const e = runEvidence(f);
+  if (e) return e === "blocked";
   return p.kind === "blocked-by-default" || p.kind === "blocked-by-policy" || p.kind === "unknown";
 }
 
@@ -14,9 +29,7 @@ const otherBlocked = (p: PolicyStatus): string[] =>
   (p.kind === "allowed" || p.kind === "blocked-by-policy") && p.otherBlocked ? p.otherBlocked : [];
 
 export function needsAction(f: FileResult): boolean {
-  return (
-    f.policy.kind !== "not-affected" && (stopsRunning(f.policy) || f.analysis.risk === "unsafe" || otherBlocked(f.policy).length > 0)
-  );
+  return f.policy.kind !== "not-affected" && (stopsRunning(f) || f.analysis.risk === "unsafe" || otherBlocked(f.policy).length > 0);
 }
 
 function otherBlockedText(p: PolicyStatus): string {
@@ -26,18 +39,40 @@ function otherBlockedText(p: PolicyStatus): string {
   return ` But its ${ev.length === 1 ? "trigger" : "triggers"} ${names} ${ev.length === 1 ? "isn't" : "aren't"} in the policy's allowed_events, so the workflow won't run on ${ev.length === 1 ? "it" : "them"}. Add ${ev.length === 1 ? "it" : "them"} to the policy.`;
 }
 
-export function statusLine(p: PolicyStatus): string {
+const unchecked = (p: PolicyStatus) => (p.kind === "unknown" ? ` Policies weren't checked: ${p.reason}.` : "");
+
+export function statusLine(f: FileResult): string {
+  const p = f.policy;
+  const h = f.history;
+  const e = runEvidence(f);
+  if (h && e === "blocked") {
+    const head = `Blocked now: ${runs(h.blocked)} since ${SINCE} ended in startup_failure, the latest on ${h.latest!.date}. Blocked runs have 0 jobs and add no check to the pull request.`;
+    if (p.kind === "allowed") return `${head} Yet ${list(p.policies)} allows it, so look for an error in the file, and at the policy's Insights.`;
+    if (p.kind === "blocked-by-policy") return `${head} ${list(p.policies)} doesn't allow pull_request_target.${otherBlockedText(p)}`;
+    if (p.kind === "blocked-by-default") return `${head} No Actions event policy allows pull_request_target for this file.`;
+    return head + unchecked(p);
+  }
+  if (h && e === "running") {
+    const after = h.blocked ? `, after ${runs(h.blocked)} ended in startup_failure` : "";
+    const started = `its latest pull_request_target run (${h.latest!.date}) started${after}`;
+    if (p.kind === "allowed") return `Keeps running: allowed by ${list(p.policies)}, and ${started}.${otherBlockedText(p)}`;
+    if (p.kind === "blocked-by-policy") {
+      return `Runs: ${started}, though ${list(p.policies)} doesn't allow pull_request_target. Check the policy's Insights.${otherBlockedText(p)}`;
+    }
+    return `Runs: ${started}. So an event policy allows it, or GitHub's block doesn't cover this repository.${unchecked(p)}`;
+  }
+  const quiet = h ? ` No pull_request_target runs since ${SINCE} to confirm it.` : f.historyError ? ` Run history couldn't be read: ${f.historyError}.` : "";
   switch (p.kind) {
     case "allowed":
       return `Keeps running: allowed by ${list(p.policies)}.${otherBlockedText(p)}`;
     case "blocked-by-policy":
-      return `Blocked now: ${list(p.policies)} doesn't allow pull_request_target.${otherBlockedText(p)}`;
+      return `Blocked by a policy: ${list(p.policies)} doesn't allow pull_request_target.${otherBlockedText(p)}${quiet}`;
     case "blocked-by-default":
-      return "Stops running on December 2: no Actions event policy allows pull_request_target for this file.";
+      return `Blocked since ${SINCE}: no Actions event policy allows pull_request_target for this file.${quiet}`;
     case "not-affected":
       return `Not affected (${p.reason}).`;
     case "unknown":
-      return `Stops running on December 2${p.isPublic ? "" : " if the repository is public"}, unless an event policy allows it (couldn't check: ${p.reason}).`;
+      return `Blocked since ${SINCE}${p.isPublic ? "" : " if the repository is public"}, unless an event policy allows it (couldn't check: ${p.reason}).${quiet}`;
   }
 }
 
@@ -64,12 +99,15 @@ export function fixLines(f: FileResult, slug: string | undefined): string[] {
       out.push("If it only needs read access, add `permissions: contents: read` and switch to `pull_request` instead.");
     }
   }
-  if (allowable(a.fix) && f.policy.kind !== "allowed") {
+  const stillRuns = f.policy.kind === "allowed" || runEvidence(f) === "running";
+  if (allowable(a.fix) && !stillRuns) {
     out.push("Or keep it as it is and allow only this file:");
     out.push(`  ${allowPolicyCommand(slug ?? "OWNER/REPO", a.path, a.triggers)}`);
   }
   if (a.risk === "unsafe" && f.policy.kind === "allowed") {
     out.push("A policy allows this file, so it keeps running, and it stays exploitable. Fix it or remove it from that policy.");
+  } else if (a.risk === "unsafe" && stillRuns) {
+    out.push("It still runs, so it stays exploitable. Fix it, or remove whatever allows it to run.");
   }
   return out;
 }
@@ -114,8 +152,10 @@ export function renderText(results: RepoResult[], s: Style = plain, verbose = fa
       const a = f.analysis;
       const mark = needsAction(f) ? s.red("✗") : f.policy.kind === "not-affected" ? s.dim("–") : s.green("✓");
       out.push(`  ${mark} ${s.bold(clean(a.path))}`);
-      const st = statusLine(f.policy);
-      out.push(`      ${stopsRunning(f.policy) ? s.yellow(st) : st}`);
+      const st = statusLine(f);
+      out.push(`      ${stopsRunning(f) ? s.yellow(st) : st}`);
+      const run = shownRun(f);
+      if (run) out.push(s.dim(`      ${run.label}: ${clean(run.url)}`));
       if (a.error) out.push(`      ${s.yellow(a.error)}`);
       const riskText = RISK_TEXT[a.risk];
       out.push(`      ${a.risk === "unsafe" ? s.red(riskText) : a.risk === "review" ? s.yellow(riskText) : riskText}`);
@@ -141,13 +181,15 @@ export function renderText(results: RepoResult[], s: Style = plain, verbose = fa
 
 export function summary(results: RepoResult[], s: Style = plain): string {
   const files = results.flatMap((r) => r.files);
-  const stop = files.filter((f) => stopsRunning(f.policy)).length;
+  const stop = files.filter((f) => stopsRunning(f)).length;
+  const blockedRuns = files.reduce((n, f) => n + (f.history?.blocked ?? 0), 0);
   const unsafe = files.filter((f) => f.analysis.risk === "unsafe" && f.policy.kind !== "not-affected").length;
   const errors = results.filter((r) => r.error).length;
   const repos = results.length === 1 ? "1 repository" : `${results.length} repositories`;
   if (files.length === 0 && errors === 0) return s.green(`✓ No pull_request_target workflows in ${repos}. Nothing to do.`);
   const parts = [`${files.length} pull_request_target workflow${files.length === 1 ? "" : "s"} in ${repos}`];
-  parts.push(stop ? s.yellow(`${stop} stop${stop === 1 ? "s" : ""} running on December 2`) : s.green("none stop running"));
+  parts.push(stop ? s.yellow(`${stop} blocked`) : s.green("none blocked"));
+  if (blockedRuns) parts.push(s.yellow(`${blockedRuns} blocked run${blockedRuns === 1 ? "" : "s"} since ${SINCE}`));
   if (unsafe) parts.push(s.red(`${unsafe} unsafe`));
   if (errors) parts.push(s.red(`${errors} couldn't be scanned`));
   return parts.join(", ") + ".";
@@ -167,7 +209,8 @@ export function renderMarkdown(results: RepoResult[]): string {
     for (const f of r.files) {
       const a = f.analysis;
       out.push(`#### ${needsAction(f) ? "❌" : "✅"} ${mdCode(a.path)}`, "");
-      out.push(`- ${statusLine(f.policy)}`);
+      const run = shownRun(f);
+      out.push(`- ${statusLine(f)}${run ? ` [${run.label}](${run.url})` : ""}`);
       out.push(`- ${RISK_TEXT[a.risk]}`);
       if (a.error) out.push(`- ${mdText(a.error)}`);
       for (const fd of a.findings) out.push(`  - ${fd.line ? `line ${fd.line}: ` : ""}${mdText(fd.message)}`);
@@ -194,7 +237,7 @@ export function renderJson(results: RepoResult[]): string {
         ...r,
         files: r.files.map((f) => ({
           ...f,
-          stopsRunning: stopsRunning(f.policy),
+          stopsRunning: stopsRunning(f),
           needsAction: needsAction(f),
           allowPolicy: allowable(f.analysis.fix) ? allowPolicyBody(f.analysis.path, f.analysis.triggers) : undefined,
         })),
@@ -203,6 +246,14 @@ export function renderJson(results: RepoResult[]): string {
     null,
     2,
   );
+}
+
+/** The run that backs the status line: the latest blocked run, or else the latest run. */
+function shownRun(f: FileResult): { label: string; url: string } | undefined {
+  const h = f.history;
+  if (!h?.latest) return undefined;
+  if (runEvidence(f) === "blocked") return { label: "Latest blocked run", url: h.latest.url };
+  return { label: "Latest run", url: h.latest.url };
 }
 
 /** Fix advice is noise for files that are fine, or already allowed and safe. */
