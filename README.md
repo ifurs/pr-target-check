@@ -35,7 +35,7 @@ npx github:ifurs/pr-target-check owner/repo       # one repo on GitHub
 npx github:ifurs/pr-target-check --owner my-org   # every public repo of an org or user
 ```
 
-To run a fixed release instead of the latest `main`, add the tag: `npx github:ifurs/pr-target-check#v0.1.0`. Release tags can't be moved or deleted.
+To run a fixed release instead of the latest `main`, add the tag: `npx github:ifurs/pr-target-check#v0.2.0`. Release tags can't be moved or deleted.
 
 The tool is **read-only**. It never changes anything on GitHub. When a fix needs a change on GitHub, it prints a command for you to review and run yourself.
 
@@ -156,7 +156,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-      - run: npx -y github:ifurs/pr-target-check#v0.1.0 "$GITHUB_REPOSITORY" --markdown >> "$GITHUB_STEP_SUMMARY"
+      - run: npx -y github:ifurs/pr-target-check#v0.2.0 "$GITHUB_REPOSITORY" --markdown >> "$GITHUB_STEP_SUMMARY"
         env:
           GH_TOKEN: ${{ github.token }}
 ```

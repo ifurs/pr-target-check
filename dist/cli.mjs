@@ -8157,7 +8157,7 @@ async function scanOwner(gh, owner, onProgress) {
 }
 
 // src/cli.ts
-var VERSION = true ? "0.1.0" : "dev";
+var VERSION = true ? "0.2.0" : "dev";
 var HELP = `pr-target-check: find the GitHub Actions workflows that GitHub has blocked since
 December 2, 2026, when pull_request_target stopped running by default in public repositories,
 and get a safe fix for each. Blocked runs end in startup_failure with 0 jobs.
