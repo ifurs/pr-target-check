@@ -221,8 +221,10 @@ The job's token can't read Actions policies, because that needs admin access. Ru
 | `code` | Severity | Meaning |
 |---|---|---|
 | `runs-pr-code` | high | A `run:` step or local action (`uses: ./…`) runs after the PR's code is checked out, in the same job. |
-| `script-injection` | high | PR text (`title`, `body`, `head.ref`, `github.head_ref`, …) is put straight into `run:` or `actions/github-script`. |
-| `pr-checkout` | medium | `actions/checkout`, `git fetch` or `gh pr checkout` gets the PR's code. `env:` indirection is followed. |
+| `script-injection` | high | PR text (`title`, `body`, `head.ref`, `github.head_ref`, …) is put straight into `run:` or `actions/github-script`. Also whole objects that contain it, like `toJSON(github.event)`. |
+| `may-inject-script` | medium | The same whole objects in `actions/github-script`, with quotes nearby: harmful only inside a string. |
+| `pr-checkout` | medium | `actions/checkout`, `git fetch`, `gh pr checkout` or a source archive gets the PR's code, or its diff (`gh pr diff`, `diff_url`, `….patch`) is applied. `env:` and variables set in the same script are followed. |
+| `unknown-ref` | medium | `actions/checkout` or `git` gets a ref or repository that the tool can't judge, like `${{ steps.pr.outputs.sha }}`, `$(…)` or a variable set somewhere else. Also `git` or `gh pr checkout` inside `actions/github-script`. |
 | `may-run-pr-code` | medium | A third-party action runs after the PR's code is checked out. |
 | `unsafe-checkout-flag` | medium | `actions/checkout` sets `allow-unsafe-pr-checkout: true`. |
 | `reusable-workflow` | medium | A job calls another workflow. The tool doesn't follow it. |
@@ -236,6 +238,9 @@ Risk comes from the findings. Any high finding makes a file `unsafe`. Any medium
 
 - These are pattern checks, not a full analysis. They catch the common "check out the PR's code, then build it" pattern without flagging bots that only read the event data.
 - A step that runs after a PR checkout but only reads files is still flagged, so read the finding.
+- It isn't a shell interpreter. It knows the usual ways to get PR code (`git`, `gh`, `curl` of a GitHub archive or patch) and variables set as `NAME=value`. A ref it can't judge makes the file *Check it*, never *Looks safe*.
+- It doesn't look inside other scripts (`./fetch-pr.sh`) or other actions that get the PR's code themselves, and it doesn't know other ways to download it.
+- A `run:` step that gets the PR's code and runs it in the same step is *Check it*, not *Likely unsafe*.
 - For wider Actions security checks, use [zizmor](https://docs.zizmor.sh/) or [CodeQL for Actions](https://docs.github.com/en/code-security/code-scanning) alongside this tool.
 - How several event policies combine is inferred from GitHub's docs: every active policy that targets the file must allow `pull_request_target`. GitHub's policy **Insights**, which show the runs a policy would block, are the final word.
 - A workflow file with a syntax error also ends in `startup_failure`. If a file shows as *Blocked now* while a policy allows it, check the file first.

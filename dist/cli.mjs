@@ -7609,42 +7609,118 @@ async function mapLimit(items, limit, fn) {
 // src/workflow.ts
 var import_yaml = __toESM(require_dist(), 1);
 var allowable = (fix) => fix === "switch-or-allow" || fix === "split-or-allow";
-var PR_CODE_EXPR = /github\.event\.pull_request\.head\.(?:sha|ref)\b|github\.head_ref\b|github\.event\.pull_request\.merge_commit_sha\b|github\.event\.pull_request\.head\.repo\.(?:full_name|clone_url|git_url|ssh_url|html_url)\b|refs\/pull\//;
-var UNTRUSTED_TEXT = /\$\{\{[^}]*?\b(github\.event\.pull_request\.(?:title|body|head\.(?:ref|label)|head\.repo\.(?:default_branch|description|homepage))|github\.head_ref|github\.event\.(?:comment|review|review_comment)\.body)\b[^}]*\}\}/;
-var SECRET_REF = /\$\{\{[^}]*\bsecrets\.(?!GITHUB_TOKEN\b)[A-Za-z_][A-Za-z0-9_]*/;
+var PIECE = String.raw`(?:\$\{\{(?:[^}]|\}(?!\})){0,300}\}\}|\$\{(?!\{)[^}\n]{0,200}\}|\$\((?:[^()\n]|\([^()\n]{0,100}\)){0,200}\)|[^\s/$]|\$(?![{(]))`;
+var WORD = `${PIECE}{1,200}`;
+var PATH = String.raw`(?:${PIECE}|\/){1,300}`;
+var PULL_REF = new RegExp(String.raw`\bpull\/(?:${WORD}|\S{0,200})\/(?:head|merge)\b`);
+var PR_DIFF = new RegExp(String.raw`\bgh\s+pr\s+diff\b(?![^|;&\n]{0,300}--name-only)|\bpull_request\.(?:diff|patch)_url\b|\bpull\/${WORD}\.(?:diff|patch)\b|\bvnd\.github\.(?:v3\.)?(?:diff|patch)\b`, "i");
+var PR_CODE_EXPR = /github\.event\.pull_request\.head\.(?:sha|ref)\b|github\.head_ref\b|github\.event\.pull_request\.merge_commit_sha\b|github\.event\.pull_request\.head\.repo\.(?:full_name|clone_url|git_url|ssh_url|html_url)\b|\bGITHUB_HEAD_REF\b|refs\/pull\//i;
+var UNTRUSTED_TEXT = /\b(github\.event\.pull_request\.(?:title|body|head\.(?:ref|label)|head\.repo\.(?:default_branch|description|homepage))|github\.head_ref|github\.event\.(?:comment|review|review_comment)\.body)\b/i;
+var UNTRUSTED_JSON = /\b(toJSON\(\s*github(?:\.event(?:\.(?:pull_request(?:\.head(?:\.repo)?)?|comment|review|review_comment))?)?\s*\))/i;
+var TRUSTED_VALUE = /^(?:github\.(?:sha|ref|ref_name|base_ref|repository|repository_owner|workflow_sha|event_name|event\.action|run_id|run_number|run_attempt|server_url|token|event\.pull_request\.base\.[\w.]+|event\.repository\.[\w.]+)|(?:vars|secrets|runner)\.\w+|true|false|null)$/i;
+var TRUSTED_VARIABLE = /^(?:GITHUB_(?:SHA|REF|REF_NAME|BASE_REF|REPOSITORY|REPOSITORY_OWNER|SERVER_URL|WORKSPACE|TOKEN|RUN_ID|RUN_NUMBER)|RUNNER_\w+|HOME|PWD)$/;
+var SECRET_REF = /\bsecrets\.(?!GITHUB_TOKEN\b)[A-Za-z_][A-Za-z0-9_]*/;
 var SECRETS_INHERIT = /^\s*secrets:\s*inherit\s*$/m;
 var isObj = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 var str = (v) => typeof v === "string" ? v : v === void 0 || v === null ? "" : String(v);
+var WHOLE_EXPR = /\$\{\{((?:'[^']*(?:'|$)|[^'}]|\}(?!\}))*)(?:\}\})?/g;
+function expressions(text) {
+  return [...text.matchAll(WHOLE_EXPR)].map((m) => ({ text: dotted(m[1]), start: m.index, end: m.index + m[0].length }));
+}
+var dotted = (expr) => expr.replace(/\[\s*'([\w-]+)'\s*\]/g, ".$1");
 function triggersOf(on) {
   if (typeof on === "string") return [on];
   if (Array.isArray(on)) return on.filter((t) => typeof t === "string");
   if (isObj(on)) return Object.keys(on);
   return [];
 }
-function taintedEnvNames(...envs) {
-  const names = /* @__PURE__ */ new Set();
-  for (const env of envs) {
-    if (!isObj(env)) continue;
-    for (const [k, v] of Object.entries(env)) if (PR_CODE_EXPR.test(str(v))) names.add(k);
-  }
-  return names;
+var isPrRef = (text) => [text, text.replace(WHOLE_EXPR, dotted)].some((t) => PR_CODE_EXPR.test(t) || PULL_REF.test(t));
+function mentions(text, names) {
+  return [...text.matchAll(/\benv\.([\w-]+)|\$\{?(\w+)/g)].some((m) => names.has(m[1] ?? m[2]));
 }
-function mentionsTainted(text, tainted) {
-  for (const name of tainted) {
-    const n = name.replace(/[^A-Za-z0-9_]/g, "");
-    if (new RegExp(`env\\.${n}\\b|\\$\\{?${n}\\b`).test(text)) return true;
+function matrixValues(matrix, path) {
+  if (!isObj(matrix)) return void 0;
+  const { include = [], [path[0]]: own = [] } = matrix;
+  if (!Array.isArray(include) || !Array.isArray(own) || !include.every(isObj)) return void 0;
+  const rows = [...own.map((v) => ({ [path[0]]: v })), ...include.filter((row) => path[0] in row)];
+  const values = rows.map((row) => path.reduce((v, key) => isObj(v) ? v[key] : void 0, row));
+  return values.length > 0 && values.every((v) => v !== void 0 && !isObj(v)) ? values : void 0;
+}
+function unjudged(text, known, seen = []) {
+  for (const expr of expressions(text)) {
+    const names = expr.text.replace(/'[^']*'/g, "''").match(/[a-z_][\w-]*(?:\.[\w*-]+)*(?:\s*\()?/gi) ?? [];
+    for (const name of names) {
+      if (name.endsWith("(") || TRUSTED_VALUE.test(name)) continue;
+      const [context, ...path] = name.split(".");
+      const values = context === "env" && path.length === 1 && known.env[path[0]] !== void 0 ? [known.env[path[0]]] : context === "matrix" && path.length > 0 ? matrixValues(known.matrix, path) : void 0;
+      if (!values || seen.includes(name)) return true;
+      if (values.some((v) => isPrRef(str(v)) || unjudged(str(v), known, [...seen, name]))) return true;
+    }
   }
   return false;
 }
-function fetchesPrCode(run, tainted) {
+function assignments(run) {
+  const found = run.matchAll(new RegExp(String.raw`(?:^|[\s;&|(])([A-Za-z_]\w*)(\+?)=("[^"]*"|'[^']*'|(?:(?!["'(;&|])(?:${PIECE}|\/)){0,300})`, "g"));
+  return [...found].map((m) => [m[1], m[2] || /[^\s;&|)]/.test(run.charAt(m.index + m[0].length)) ? "$()" : m[3]]);
+}
+function follow(values, known) {
+  const vars = { pr: /* @__PURE__ */ new Set(), unknown: /* @__PURE__ */ new Set(), fine: /* @__PURE__ */ new Set() };
+  for (const [name, value] of values) {
+    const text = str(value);
+    const kind = isPrRef(text) || mentions(text, vars.pr) ? "pr" : unjudged(text, known) || unjudgedShell(text, vars) ? "unknown" : "fine";
+    vars[kind].add(name);
+  }
+  return vars;
+}
+function unjudgedShell(text, { unknown, fine }) {
+  const rest = text.replace(WHOLE_EXPR, "").replace(/\$\{?(\w+)/g, (m, name) => !unknown.has(name) && (fine.has(name) || TRUSTED_VARIABLE.test(name)) ? "" : m);
+  return /\$[\w({!@*]|`/.test(rest);
+}
+function injected(script, isJs) {
+  let maybe;
+  let [single, double, backtick, comment, last] = [0, 0, 0, false, 0];
+  for (const { text, start, end } of expressions(script)) {
+    if (isJs) {
+      const gap = script.slice(last, start);
+      const lines = gap.split(/(?<!\\)\n/);
+      if (lines.length > 1) single = double = 0;
+      const count = (part, quote) => part.split(quote).length - 1;
+      single += count(lines.at(-1), "'");
+      double += count(lines.at(-1), '"');
+      backtick += count(gap, "`");
+      if (/\/\*|\*\//.test(gap)) comment = gap.lastIndexOf("/*") > gap.lastIndexOf("*/");
+      last = end;
+    }
+    const m = UNTRUSTED_TEXT.exec(text) ?? UNTRUSTED_JSON.exec(text);
+    if (!m) continue;
+    if (!isJs || !/^toJSON/i.test(m[1]) || comment || [single, double, backtick].some((n) => n % 2 === 1)) return { text: m[1], certain: true };
+    if (single + double + backtick > 0) maybe ??= m[1];
+  }
+  return maybe === void 0 ? void 0 : { text: maybe, certain: false };
+}
+function flat(run) {
+  return run.replace(/\\\r?\n/g, " ").replace(/\bgit(?:\s+-[Cc]\s+\S+)+/g, "git").replace(new RegExp(String.raw`\bgh\s+(?:-R|--repo)[\s=]+${PATH}`, "g"), "gh");
+}
+function gettingLines(run) {
+  return run.split("\n").filter(
+    (line) => /\bgit\s+(?:fetch|pull|clone|checkout|switch|worktree\s+add|remote\s+(?:add|set-url))\b|\bgh\s+repo\s+clone\b/.test(line) || /\b(?:curl|wget|gh\s+api)\b/.test(line) && /\/(?:archive|tarball|zipball)\//.test(line)
+  );
+}
+function fetchesPrCode(run, pr) {
   if (/\bgh\s+pr\s+checkout\b/.test(run)) return true;
-  for (const line of run.split("\n")) {
-    if (!/\bgit\s+(?:fetch|pull|clone|checkout|switch|worktree\s+add)\b/.test(line)) continue;
-    if (/refs\/pull\/|\bpull\/[^\s]*\/(?:head|merge)\b/.test(line)) return true;
-    if (PR_CODE_EXPR.test(line) || mentionsTainted(line, tainted)) return true;
-  }
-  return false;
+  return gettingLines(run).some((line) => isPrRef(line) || mentions(line, pr));
 }
+function fetchesUnjudged(run, known, vars) {
+  return gettingLines(run).some((line) => {
+    const rest = line.replace(new RegExp(String.raw`(\bgit\s+(?:checkout|switch)\s+(?:-\S+\s+){0,5}?)(?:-[bBcC]|--(?:force-)?create|--orphan)[\s=]+${PATH}`, "g"), "$1").replace(new RegExp(String.raw`:\/\/${WORD}@`, "g"), "://");
+    return unjudged(rest, known) || unjudgedShell(rest, vars);
+  });
+}
+function getsPrDiff(run, env) {
+  return PR_DIFF.test(run) || mentions(run, new Set(Object.keys(env).filter((k) => PR_DIFF.test(str(env[k])))));
+}
+var jsGetsCode = (js) => /\bgit\b['",\s[]{1,9}(?:fetch|pull|clone|checkout|switch|apply|am)\b|\bpr['",\s]{1,9}checkout\b/.test(js);
+var appliesPatch = (run) => /\bgit\s+(?:apply|am)\b|(?:^|[|;&(])\s*patch\b/m.test(run);
 function permissionLevel(perms) {
   if (perms === void 0 || perms === null) return "none";
   if (typeof perms === "string") return perms === "write-all" ? "write" : "read";
@@ -7699,6 +7775,7 @@ function analyzeWorkflow(path, source) {
     const envName = isObj(job.environment) ? str(job.environment.name) : str(job.environment);
     const envNote = envName ? ` The job uses the "${envName}" environment: if it requires reviewers, a maintainer approves each run, but the code can still change between approval and the run.` : "";
     let prCodeAt;
+    let hasPrDiff = false;
     let reportedRun = false;
     let reportedMaybe = false;
     steps.forEach((stepRaw, i) => {
@@ -7707,14 +7784,21 @@ function analyzeWorkflow(path, source) {
       const uses = str(step.uses);
       const run = str(step.run);
       const w = isObj(step.with) ? step.with : {};
-      const tainted = taintedEnvNames(wf.env, job.env, step.env);
+      const isScript = /^actions\/github-script@/i.test(uses);
+      const script = flat(run);
+      const envs = [wf.env, job.env, step.env].filter(isObj);
+      const env = Object.assign(/* @__PURE__ */ Object.create(null), ...envs);
+      const known = { env, matrix: isObj(job.strategy) ? job.strategy.matrix : void 0 };
+      const vars = follow([...envs.flatMap((e) => Object.entries(e)), ...assignments(script)], known);
+      let unknown = false;
+      hasPrDiff ||= getsPrDiff(script, env);
       const line = lineAt(["jobs", jobId, "steps", i]);
       const label = clean(str(step.name) || uses || "run step", 80);
       if (/^actions\/checkout@/i.test(uses)) {
         const ref = str(w.ref);
         const repo = str(w.repository);
         const unsafeFlag = w["allow-unsafe-pr-checkout"] === true || str(w["allow-unsafe-pr-checkout"]) === "true";
-        if (PR_CODE_EXPR.test(ref) || PR_CODE_EXPR.test(repo) || mentionsTainted(ref + "\n" + repo, tainted)) {
+        if (isPrRef(ref) || isPrRef(repo) || mentions(ref + "\n" + repo, vars.pr)) {
           prCodeAt ??= i;
           findings.push({
             code: "pr-checkout",
@@ -7732,7 +7816,8 @@ function analyzeWorkflow(path, source) {
             message: `"${label}" sets allow-unsafe-pr-checkout: true.`
           });
         }
-      } else if (run && fetchesPrCode(run, tainted)) {
+        unknown = unjudged(ref + "\n" + repo, known);
+      } else if (run && (fetchesPrCode(script, vars.pr) || hasPrDiff && appliesPatch(script))) {
         prCodeAt ??= i;
         findings.push({
           code: "pr-checkout",
@@ -7761,21 +7846,31 @@ function analyzeWorkflow(path, source) {
             message: `"${label}" runs after the pull request's code is checked out. Check that it doesn't build, install or execute files from it.`
           });
         }
+      } else {
+        unknown = isScript ? jsGetsCode(str(w.script)) : fetchesUnjudged(script, known, vars);
       }
-      const scripted = run || (/^actions\/github-script@/i.test(uses) ? str(w.script) : "");
-      const m = scripted ? UNTRUSTED_TEXT.exec(scripted) : null;
-      if (m) {
+      if (unknown && prCodeAt === void 0) {
         findings.push({
-          code: "script-injection",
-          severity: "high",
+          code: "unknown-ref",
+          severity: "medium",
           job: jobId,
           line,
-          message: `"${label}" puts \${{ ${m[1]} }} straight into a script. A PR author controls that text and can inject commands. Pass it through env: instead.`
+          message: `"${label}" gets a ref or repository that this tool can't judge. Check that it can't be the pull request's code.`
+        });
+      }
+      const found = injected(run || (isScript ? str(w.script) : ""), !run);
+      if (found) {
+        findings.push({
+          code: found.certain ? "script-injection" : "may-inject-script",
+          severity: found.certain ? "high" : "medium",
+          job: jobId,
+          line,
+          message: `"${label}" puts \${{ ${clean(found.text, 120)} }} straight into a script. A PR author controls that text and ${found.certain ? "can inject commands" : "can inject commands if it's inside a string"}. Pass it through env: instead.`
         });
       }
     });
   }
-  if (SECRET_REF.test(source) || SECRETS_INHERIT.test(source)) {
+  if (expressions(source).some((e) => SECRET_REF.test(e.text)) || SECRETS_INHERIT.test(source)) {
     findings.push({ code: "uses-secrets", severity: "info", message: "Uses repository secrets." });
   }
   if (anyWrite) {
@@ -7791,7 +7886,7 @@ function analyzeWorkflow(path, source) {
 }
 function verdict(findings) {
   const has = (c) => findings.some((f) => f.code === c);
-  const risk = has("runs-pr-code") || has("script-injection") ? "unsafe" : has("pr-checkout") || has("may-run-pr-code") || has("unsafe-checkout-flag") || has("reusable-workflow") ? "review" : "safe";
+  const risk = has("runs-pr-code") || has("script-injection") ? "unsafe" : has("pr-checkout") || has("may-run-pr-code") || has("unknown-ref") || has("may-inject-script") || has("unsafe-checkout-flag") || has("reusable-workflow") ? "review" : "safe";
   const privileged = has("uses-secrets") || has("write-permissions") || has("default-permissions");
   const fix = !privileged ? risk === "safe" ? "switch-or-allow" : "switch" : risk === "safe" ? "split-or-allow" : "split";
   return { risk, fix };
